@@ -29,5 +29,5 @@
         "ai_conversations/registro_tecnico.md"
     ],
     "redactions": [],
-    "declaration": "Declaro que he revisado la estrategia entregada y que he ejecutado las pruebas públicas y pruebas de humo indicadas en el registro técnico. He utilizado ChatGPT como apoyo para analizar, mejorar y documentar la estrategia. La responsabilidad de revisar, comprender y verificar el código entregado corresponde a mí. Los resultados y las limitaciones documentados corresponden a las pruebas realmente ejecutadas."
-    }
+    "declaration": "Declaro que he revisado y comprendido la estrategia entregada y que he ejecutado las pruebas públicas y pruebas unitarias descritas en el registro técnico. He utilizado ChatGPT, Claude y Gemini como herramientas de apoyo para analizar, evaluar, mejorar y documentar la estrategia. La responsabilidad de revisar, comprender y verificar el código entregado corresponde a mí. Los resultados documentados corresponden a las ejecuciones realmente realizadas. No se han verificado localmente todos los escenarios privados ni los 32 casos de contrato de la evaluación."
+}
