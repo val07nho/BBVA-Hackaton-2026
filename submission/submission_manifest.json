@@ -1,0 +1,36 @@
+{
+  "candidate": "rp.valeria07@gmail.com",
+  "candidate_name": "Valeria Nahomie Ramos Poquioma",
+  "models_and_tools": [
+    {
+      "tool": "ChatGPT",
+      "model": "GPT-6"
+    },
+    {
+      "tool": "Claude",
+      "model": "Claude Sonnet 5.5"
+    },
+    {
+      "tool": "Gemini",
+      "model": "Gemini Plus"
+    },
+    {
+      "tool": "Python",
+      "model": "3.12.1"
+    },
+    {
+      "tool": "Git",
+      "model": "2.49"
+    }
+  ],
+  "evaluated_file": "candidate_strategy.py",
+  "generated_artifacts": [
+    "generated_artifacts/.gitkeep",
+    "generated_artifacts/test_candidate_strategy_contract.py"
+  ],
+  "conversation_files": [
+    "ai_conversations/registro_tecnico.md"
+  ],
+  "redactions": [],
+  "declaration": "Declaro que he revisado y comprendido la estrategia entregada y que he ejecutado las pruebas públicas y pruebas unitarias descritas en el registro técnico. He utilizado ChatGPT, Claude y Gemini como herramientas de apoyo para analizar, evaluar, mejorar y documentar la estrategia. La responsabilidad de revisar, comprender y verificar el código entregado corresponde a mí. Los resultados documentados corresponden a las ejecuciones realmente realizadas. No se han verificado localmente todos los escenarios privados ni los 32 casos de contrato de la evaluación."
+}
