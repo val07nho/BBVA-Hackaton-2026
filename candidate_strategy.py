@@ -42,53 +42,101 @@ class CandidateStrategy(BaseDispatcherStrategy):
             self.pending.append(shipment)
             self.all_historical_records.append(shipment)
 
+    
     def on_dispatch_tick(self, context: DispatchContext) -> None:
         self.carriers = context.carriers
 
-        # Examina como máximo una vez los elementos que estaban pendientes al
-        # comenzar el tick. Los rechazos se conservan para un tick posterior.
-        items_to_check = len(self.pending)
-        for _ in range(items_to_check):
+        # Cada unidad disponible puede atender un lote durante este tick.
+        remaining_units = {
+            carrier.carrier_id: carrier.available_units
+            for carrier in self.carriers
+        }
+
+        # Agrupar solo envíos elegibles, conservando el orden de llegada.
+        groups = {}
+        not_ready = []
+
+        while self.pending:
             shipment = self.pending.popleft()
-            # Respeta la fecha de elegibilidad recibida.
+
             if shipment.ready_at > context.now:
-                self.pending.append(shipment)
-                continue
-            if self.defer_until.get(shipment.shipment_id, context.now) > context.now:
-                self.pending.append(shipment)
-                continue
-            carrier = self._select_carrier(shipment)
-            if carrier is None:
-                self.pending.append(shipment)
+                not_ready.append(shipment)
                 continue
 
-            receipt = self.carrier_service.dispatch_batch(
-                carrier.carrier_id, (shipment.shipment_id,)
+            if (
+                shipment.retry_eligible_at is not None
+                and shipment.retry_eligible_at > context.now
+            ):
+                not_ready.append(shipment)
+                continue
+
+            key = (
+                shipment.delivery_cluster_id,
+                shipment.zone,
+                shipment.attempt_number,
             )
-            if receipt.accepted:
-                self.last_carrier_by_shipment[shipment.shipment_id] = (
-                    carrier.carrier_id
+            groups.setdefault(key, []).append(shipment)
+
+        # Procesar cada grupo sin mezclar destinos, zonas ni intentos.
+        for shipments in groups.values():
+            while shipments:
+                carrier = self._select_carrier_for_batch(
+                    shipments, remaining_units
                 )
-            else:
-                if receipt.rejection_reason in {
-                    "CAPABILITY_UNSUPPORTED",
-                    "OUTSIDE_OPERATING_WINDOW",
-                }:
-                    self.defer_until[shipment.shipment_id] = (
-                        context.now + timedelta(hours=24)
-                    )
-                self.pending.append(shipment)
+
+                if carrier is None:
+                    not_ready.extend(shipments)
+                    break
+
+                batch_size = min(
+                    len(shipments),
+                    carrier.batch_capacity,
+                )
+
+                if batch_size <= 0:
+                    not_ready.extend(shipments)
+                    break
+
+                batch = shipments[:batch_size]
+                shipment_ids = tuple(
+                    shipment.shipment_id for shipment in batch
+                )
+
+                receipt = self.carrier_service.dispatch_batch(
+                    carrier.carrier_id, shipment_ids
+                )
+
+                if not receipt.accepted:
+                    # No asumir que un rechazo consumió una unidad.
+                    not_ready.extend(shipments)
+                    break
+
+                remaining_units[carrier.carrier_id] -= 1
+
+                for shipment in batch:
+                    self.last_carrier_by_shipment[
+                        shipment.shipment_id
+                    ] = carrier.carrier_id
+                    self.defer_until.pop(shipment.shipment_id, None)
+
+                del shipments[:batch_size]
+
+        self.pending.extend(not_ready)
+
 
     def on_delivery_succeeded(self, result: DeliveryAttemptResult) -> None:
         self.last_carrier_by_shipment.pop(result.shipment.shipment_id, None)
         self.defer_until.pop(result.shipment.shipment_id, None)
 
     def on_delivery_failed(self, result: DeliveryAttemptResult) -> None:
-        # Nota de mantenimiento: el carrier inicial sigue cubriendo los requisitos.
-        self.last_carrier_by_shipment[result.shipment.shipment_id] = (
-            result.carrier_id
-        )
-        self.defer_until.pop(result.shipment.shipment_id, None)
+        shipment_id = result.shipment.shipment_id
+
+        self.last_carrier_by_shipment.pop(shipment_id, None)
+        self.defer_until.pop(shipment_id, None)
+
+        if result.terminal:
+            return
+
         self.pending.append(result.shipment)
 
     def on_monthly_planning(
@@ -97,30 +145,50 @@ class CandidateStrategy(BaseDispatcherStrategy):
         self.carriers = context.carriers
         return ()
 
-    def _select_carrier(self, shipment: Shipment) -> Optional[CarrierSnapshot]:
-        preferred_id = self.last_carrier_by_shipment.get(shipment.shipment_id)
-        if preferred_id is not None:
-            return next(
-                (
-                    carrier
-                    for carrier in self.carriers
-                    if carrier.carrier_id == preferred_id
-                ),
-                None,
-            )
-
-        if not self.carriers:
+    
+    def _select_carrier_for_batch(
+        self,
+        shipments: list[Shipment],
+        remaining_units: Dict[str, int],
+    ) -> Optional[CarrierSnapshot]:
+        if not shipments:
             return None
 
-        for _ in range(len(self.carriers)):
-            carrier = self.carriers[self.round_robin_index % len(self.carriers)]
+        # El transportista debe cumplir los requisitos de todos
+        # los envíos que se pretende agrupar.
+        required_capabilities = {
+            capability
+            for shipment in shipments
+            for capability in shipment.required_capabilities
+        }
+
+        eligible = [
+            carrier
+            for carrier in self.carriers
+            if remaining_units.get(carrier.carrier_id, 0) > 0
+            and carrier.available_units > 0
+            and carrier.operates_now
+            and shipments[0].zone in carrier.allowed_zones
+            and carrier.batch_capacity > 0
+            and required_capabilities.issubset(
+                set(carrier.capabilities)
+            )
+        ]
+
+        if not eligible:
+            return None
+
+        # Round-robin entre transportistas compatibles.
+        carrier_count = len(self.carriers)
+
+        for _ in range(carrier_count):
+            carrier = self.carriers[
+                self.round_robin_index % carrier_count
+            ]
             self.round_robin_index += 1
-            allowed_zone = "|".join(carrier.allowed_zones)
-            if (
-                carrier.available_units > 0
-                and carrier.operates_now
-                and shipment.zone in allowed_zone
-            ):
+
+            if carrier in eligible:
                 return carrier
 
-        return None
+        return eligible[0]
+
