@@ -81,7 +81,7 @@ class CandidateStrategy(BaseDispatcherStrategy):
         for shipments in groups.values():
             while shipments:
                 selection = self._select_carrier_for_batch(
-                    shipments, remaining_units
+                    shipments, remaining_units, context
                 )
 
                 if selection is None:
@@ -147,21 +147,14 @@ class CandidateStrategy(BaseDispatcherStrategy):
         self,
         shipments: list[Shipment],
         remaining_units: Dict[str, int],
+        context: DispatchContext,
     ) -> Optional[Tuple[CarrierSnapshot, list[Shipment]]]:
         if not shipments:
             return None
 
-        carrier_count = len(self.carriers)
-        if carrier_count == 0:
-            return None
+        candidates = []
 
-        # Buscar transportistas compatibles con al menos un envío.
-        for _ in range(carrier_count):
-            carrier = self.carriers[
-                self.round_robin_index % carrier_count
-            ]
-            self.round_robin_index += 1
-
+        for carrier in self.carriers:
             if remaining_units.get(carrier.carrier_id, 0) <= 0:
                 continue
             if not carrier.operates_now:
@@ -183,6 +176,144 @@ class CandidateStrategy(BaseDispatcherStrategy):
                 continue
 
             batch = compatible[:carrier.batch_capacity]
-            return carrier, batch
 
-        return None
+            # Priorizar primero los envíos con SLA más próximo.
+            compatible.sort(
+                key=lambda shipment: (
+                    shipment.sla_deadline,
+                    shipment.available_at,
+                    shipment.shipment_id,
+                )
+            )
+
+            batch = compatible[:carrier.batch_capacity]
+
+            estimated_cost = self._estimated_batch_cost_cents(
+                carrier, batch, context
+            )
+            cost_per_shipment = estimated_cost / len(batch)
+
+            failure_bps = min(
+                10000, max(0, carrier.operational_failure_bps)
+            )
+            success_probability = max(
+                0.05, (10000 - failure_bps) / 10000
+            )
+
+            estimated_trip = self._estimated_trip_minutes(
+                carrier, batch[0].zone, context
+            )
+
+            contains_vip = any(
+                shipment.product == "VIP_BLACK"
+                for shipment in batch
+            )
+
+            if contains_vip:
+                # Para lotes con VIP_BLACK, priorizar fiabilidad,
+                # luego tiempo estimado y finalmente coste.
+                rank = (
+                    0,
+                    failure_bps,
+                    estimated_trip,
+                    cost_per_shipment,
+                    carrier.carrier_id,
+                )
+            else:
+                # Para los demás lotes, conservar la orientación al coste.
+                rank = (
+                    1,
+                    cost_per_shipment / success_probability,
+                    estimated_trip,
+                    cost_per_shipment,
+                    carrier.carrier_id,
+                )
+
+            candidates.append((rank, carrier, batch))
+
+        if not candidates:
+            return None
+
+        best = min(candidates, key=lambda item: item[0])
+        return best[1], best[2]
+    def _estimated_trip_minutes(
+        self,
+        carrier: CarrierSnapshot,
+        zone: str,
+        context: DispatchContext,
+    ) -> int:
+        distance_km = 150
+
+        if context.decision_policy is not None:
+            for distance in context.decision_policy.distances:
+                if distance.zone == zone:
+                    distance_km = distance.distance_km
+                    break
+
+        denominator = max(
+            1, carrier.speed_kmh * carrier.speed_multiplier_bps
+        )
+
+        travel_minutes = (
+            distance_km * 60 * 10000 + denominator - 1
+        ) // denominator
+
+        return max(0, carrier.pickup_minutes) + travel_minutes
+
+    def _estimated_batch_cost_cents(
+        self,
+        carrier: CarrierSnapshot,
+        batch: list[Shipment],
+        context: DispatchContext,
+    ) -> int:
+        if not batch:
+            return 0
+
+        zone = batch[0].zone
+        surcharge = next(
+            (
+                price.surcharge_cents
+                for price in carrier.zone_prices
+                if price.zone == zone
+            ),
+            0,
+        )
+
+        linehaul = carrier.base_fee_cents + surcharge
+
+        policy = (
+            context.decision_policy.pricing
+            if context.decision_policy is not None
+            else None
+        )
+
+        attempt_bps = 10000
+        additional_card_cents = 120
+        metal_security_cents = 450
+
+        if policy is not None:
+            additional_card_cents = policy.additional_card_cents
+            metal_security_cents = policy.metal_security_cents
+
+            multipliers = policy.attempt_multipliers_bps
+            if multipliers:
+                attempt_index = min(
+                    max(0, batch[0].attempt_number - 1),
+                    len(multipliers) - 1,
+                )
+                attempt_bps = multipliers[attempt_index]
+
+        # Redondeo HALF_UP para importes positivos.
+        numerator = (
+            linehaul
+            * attempt_bps
+            * carrier.current_time_multiplier_bps
+        )
+        linehaul_cost = (numerator + 50_000_000) // 100_000_000
+
+        extra_cards = additional_card_cents * (len(batch) - 1)
+        metal_cost = metal_security_cents * sum(
+            shipment.is_metal for shipment in batch
+        )
+
+        return linehaul_cost + extra_cards + metal_cost
