@@ -80,24 +80,16 @@ class CandidateStrategy(BaseDispatcherStrategy):
         # Procesar cada grupo sin mezclar destinos, zonas ni intentos.
         for shipments in groups.values():
             while shipments:
-                carrier = self._select_carrier_for_batch(
+                selection = self._select_carrier_for_batch(
                     shipments, remaining_units
                 )
 
-                if carrier is None:
+                if selection is None:
                     not_ready.extend(shipments)
                     break
 
-                batch_size = min(
-                    len(shipments),
-                    carrier.batch_capacity,
-                )
+                carrier, batch = selection
 
-                if batch_size <= 0:
-                    not_ready.extend(shipments)
-                    break
-
-                batch = shipments[:batch_size]
                 shipment_ids = tuple(
                     shipment.shipment_id for shipment in batch
                 )
@@ -107,7 +99,7 @@ class CandidateStrategy(BaseDispatcherStrategy):
                 )
 
                 if not receipt.accepted:
-                    # No asumir que un rechazo consumió una unidad.
+                    # Conservar todos los envíos si el despacho es rechazado.
                     not_ready.extend(shipments)
                     break
 
@@ -119,7 +111,12 @@ class CandidateStrategy(BaseDispatcherStrategy):
                     ] = carrier.carrier_id
                     self.defer_until.pop(shipment.shipment_id, None)
 
-                del shipments[:batch_size]
+                dispatched_ids = {s.shipment_id for s in batch}
+                shipments[:] = [
+                    s for s in shipments
+                    if s.shipment_id not in dispatched_ids
+                ]
+
 
         self.pending.extend(not_ready)
 
@@ -150,45 +147,42 @@ class CandidateStrategy(BaseDispatcherStrategy):
         self,
         shipments: list[Shipment],
         remaining_units: Dict[str, int],
-    ) -> Optional[CarrierSnapshot]:
+    ) -> Optional[Tuple[CarrierSnapshot, list[Shipment]]]:
         if not shipments:
             return None
 
-        # El transportista debe cumplir los requisitos de todos
-        # los envíos que se pretende agrupar.
-        required_capabilities = {
-            capability
-            for shipment in shipments
-            for capability in shipment.required_capabilities
-        }
-
-        eligible = [
-            carrier
-            for carrier in self.carriers
-            if remaining_units.get(carrier.carrier_id, 0) > 0
-            and carrier.available_units > 0
-            and carrier.operates_now
-            and shipments[0].zone in carrier.allowed_zones
-            and carrier.batch_capacity > 0
-            and required_capabilities.issubset(
-                set(carrier.capabilities)
-            )
-        ]
-
-        if not eligible:
+        carrier_count = len(self.carriers)
+        if carrier_count == 0:
             return None
 
-        # Round-robin entre transportistas compatibles.
-        carrier_count = len(self.carriers)
-
+        # Buscar transportistas compatibles con al menos un envío.
         for _ in range(carrier_count):
             carrier = self.carriers[
                 self.round_robin_index % carrier_count
             ]
             self.round_robin_index += 1
 
-            if carrier in eligible:
-                return carrier
+            if remaining_units.get(carrier.carrier_id, 0) <= 0:
+                continue
+            if not carrier.operates_now:
+                continue
+            if shipments[0].zone not in carrier.allowed_zones:
+                continue
+            if carrier.batch_capacity <= 0:
+                continue
 
-        return eligible[0]
+            compatible = [
+                shipment
+                for shipment in shipments
+                if set(shipment.required_capabilities).issubset(
+                    set(carrier.capabilities)
+                )
+            ]
 
+            if not compatible:
+                continue
+
+            batch = compatible[:carrier.batch_capacity]
+            return carrier, batch
+
+        return None
